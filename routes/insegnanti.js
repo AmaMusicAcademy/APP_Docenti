@@ -31,6 +31,26 @@ pool.query(`
   ADD COLUMN IF NOT EXISTS disponibilita    TEXT
 `).catch(() => {});
 
+// Migration: campi ricevuta acconto
+(async () => {
+  try {
+    await pool.query(`ALTER TABLE insegnanti ADD COLUMN IF NOT EXISTS iban TEXT`);
+    await pool.query(`ALTER TABLE insegnanti ADD COLUMN IF NOT EXISTS progetto_ricevuta TEXT`);
+    await pool.query(`ALTER TABLE insegnanti ADD COLUMN IF NOT EXISTS ricevuta_acconto_attiva BOOLEAN DEFAULT FALSE`);
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS ricevute_emesse (
+        id SERIAL PRIMARY KEY,
+        insegnante_id INTEGER NOT NULL REFERENCES insegnanti(id),
+        numero INTEGER NOT NULL,
+        data_emissione DATE NOT NULL DEFAULT CURRENT_DATE,
+        compenso_lordo NUMERIC(10,2) NOT NULL,
+        mese_competenza TEXT,
+        created_at TIMESTAMPTZ DEFAULT NOW()
+      )
+    `);
+  } catch (e) { console.error('[insegnanti] migration ricevute:', e.message); }
+})();
+
 // GET /api/insegnante/me
 router.get('/insegnante/me', authenticateToken, async (req, res) => {
   try {
@@ -204,7 +224,7 @@ router.get('/insegnanti/:id/lezioni', authenticateToken, async (req, res) => {
 // PATCH /api/insegnanti/:id  — aggiorna anagrafica (solo admin)
 router.patch('/insegnanti/:id', ...requireRole('admin'), async (req, res) => {
   const { id } = req.params;
-  const campi = ['nome','cognome','username','strumento','disponibilita','telefono','email','indirizzo','data_nascita','data_inizio','colore'];
+  const campi = ['nome','cognome','username','strumento','disponibilita','telefono','email','indirizzo','data_nascita','data_inizio','colore','iban','progetto_ricevuta','ricevuta_acconto_attiva'];
   const sets = []; const vals = [];
   campi.forEach(c => {
     if (req.body[c] !== undefined) { sets.push(`${c} = $${vals.length+1}`); vals.push(req.body[c] || null); }
@@ -510,6 +530,35 @@ router.patch('/insegnante/notifiche/letto-tutte', authenticateToken, async (req,
     res.json({ ok: true });
   } catch (err) {
     res.status(500).json({ error: 'Errore' });
+  }
+});
+
+// GET /api/insegnanti/:id/prossimo-numero-ricevuta
+router.get('/insegnanti/:id/prossimo-numero-ricevuta', ...requireRole('admin'), async (req, res) => {
+  try {
+    const { rows } = await pool.query(
+      `SELECT COALESCE(MAX(numero), 0) + 1 AS prossimo FROM ricevute_emesse WHERE insegnante_id = $1`,
+      [req.params.id]
+    );
+    res.json({ numero: rows[0].prossimo });
+  } catch (e) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// POST /api/insegnanti/:id/ricevute — registra emissione ricevuta
+router.post('/insegnanti/:id/ricevute', ...requireRole('admin'), async (req, res) => {
+  const { numero, data_emissione, compenso_lordo, mese_competenza } = req.body;
+  if (!numero || !compenso_lordo) return res.status(400).json({ error: 'numero e compenso_lordo obbligatori' });
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO ricevute_emesse (insegnante_id, numero, data_emissione, compenso_lordo, mese_competenza)
+       VALUES ($1, $2, $3, $4, $5) RETURNING *`,
+      [req.params.id, numero, data_emissione || new Date().toISOString().slice(0,10), compenso_lordo, mese_competenza || null]
+    );
+    res.json(rows[0]);
+  } catch (e) {
+    res.status(500).json({ error: e.message });
   }
 });
 
